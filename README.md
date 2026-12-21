@@ -10,8 +10,10 @@ the code and committed artifacts needed to reproduce the figures in `results/`.
 ![Generative graphical model of the cardiac digital-twin EP emulator](figs/model_dag.png)
 
 *The generative model: population hyperparameters and SSM shape weights modulate
-per-patient baselines and EP coefficients, which generate each patient's simulated
-activation times. (Regenerate with `python figs/make_model_dag.py`.)*
+per-patient baselines and the leading $1/\mathrm{CV}$ conduction slope, while
+higher-order polynomial coefficients share population-level priors; these generate
+each patient's simulated activation times. (Regenerate with
+`python figs/make_model_dag.py`.)*
 
 ## Quickstart
 
