@@ -1,0 +1,20 @@
+[project]
+name = "hierarchical-hearts"
+version = "0.1.0"
+description = "Cardiac digital twin: hierarchical Bayesian (variational-inference) emulation of whole-heart electrophysiology, with code to reproduce the figures of the accompanying conference paper."
+readme = "README.md"
+requires-python = ">=3.9.10"
+dependencies = [
+    "ipykernel>=6.31.0",
+    "jax>=0.4.30",
+    "matplotlib>=3.9.4",
+    "numpy>=2.0.2",
+    "numpyro>=0.19.0",
+    "optax>=0.2.4",
+    "pandas>=2.3.3",
+]
+
+[dependency-groups]
+dev = [
+    "ipykernel>=6.31.0",
+]

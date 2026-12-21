@@ -1,0 +1,14 @@
+
+ 
+__pycache__/
+*.pyc
+.DS_Store
+.venv/
+.ipynb_checkpoints/
+
+# Local AI-agent rules (not part of the repo)
+clinerules/
+
+# Scratch outputs from CLI runs (committed figure artifacts under results/ stay tracked)
+results/cli/
+results/regenerated/
