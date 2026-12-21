@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import math
 import pickle
+from functools import partial
 from pathlib import Path
 from typing import Any, Dict, List, Tuple
 
@@ -256,7 +257,10 @@ def hierarchical_ep_model_vi(
     flat_recip_ventricles: jnp.ndarray = None,
     flat_A_obs: jnp.ndarray = None,
     flat_V_obs: jnp.ndarray = None,
+    max_ssm_modes: int = None,
 ):
+    """Hierarchical VI model. `max_ssm_modes` optionally limits how many SSM
+    shape modes modulate the patient coefficients (default: min(K, 3))."""
     if data is not None:
         J = data.get("J", J)
         patient_indices = data.get("patient_indices", patient_indices)
@@ -297,7 +301,7 @@ def hierarchical_ep_model_vi(
     # Normal-Gamma scale-mixture equivalent to StudentT(df=3.0, loc=0.0, scale=0.10):
     # alpha = df / 2 = 1.5, beta = (df * scale^2) / 2 = 0.015
     # Modulates 2 targets per chamber: index 0 -> patient_baseline, index 1 -> x0 (1/CV)
-    K_sub = min(K, 3)
+    K_sub = min(K, max_ssm_modes) if max_ssm_modes is not None else min(K, 3)
     ng_shape = (2, 2, K_sub)
 
     shape_spatial_tau = numpyro.sample(
@@ -379,12 +383,13 @@ def structured_hierarchical_guide(
     flat_recip_ventricles: jnp.ndarray = None,
     flat_A_obs: jnp.ndarray = None,
     flat_V_obs: jnp.ndarray = None,
+    max_ssm_modes: int = None,
 ):
     if data is not None:
         J = data.get("J", J)
         ssm_modes = data.get("ssm_modes", ssm_modes)
 
-    K_sub = min(ssm_modes.shape[1], 3)
+    K_sub = min(ssm_modes.shape[1], max_ssm_modes) if max_ssm_modes is not None else min(ssm_modes.shape[1], 3)
     M_poly = 9
     ng_shape = (2, 2, K_sub)
     ng_size = math.prod(ng_shape)
@@ -506,13 +511,17 @@ def structured_hierarchical_guide(
         )
 
 
-def fit_calibrated_vi(data: dict, num_steps: int = 20_000, lr: float = 2e-3, seed: int = 0):
+def fit_calibrated_vi(data: dict, num_steps: int = 20_000, lr: float = 2e-3, seed: int = 0,
+                      max_ssm_modes: int | None = None):
     schedule = optax.cosine_decay_schedule(init_value=lr, decay_steps=num_steps, alpha=0.02)
     optimizer = optax.chain(optax.clip_by_global_norm(20.0), optax.adam(schedule))
 
+    model_fn = partial(hierarchical_ep_model_vi, max_ssm_modes=max_ssm_modes)
+    guide_fn = partial(structured_hierarchical_guide, max_ssm_modes=max_ssm_modes)
+
     svi = SVI(
-        hierarchical_ep_model_vi,
-        structured_hierarchical_guide,
+        model_fn,
+        guide_fn,
         optimizer,
         loss=Trace_ELBO(num_particles=4),
     )
@@ -522,33 +531,70 @@ def fit_calibrated_vi(data: dict, num_steps: int = 20_000, lr: float = 2e-3, see
 
     # Posterior draws include partially-pooled patient_baseline_* & patient_spatial_coefs_*
     predictive = Predictive(
-        hierarchical_ep_model_vi,
-        guide=structured_hierarchical_guide,
+        model_fn,
+        guide=guide_fn,
         params=svi_result.params,
         num_samples=1000,
     )
     posterior_samples = predictive(jax.random.PRNGKey(seed + 1), data=data)
     return svi_result, posterior_samples
 
-def get_all_posterior_samples(svi_result, data: dict, num_samples: int = 1000, seed: int = 1):
-    k1, k2 = jax.random.split(jax.random.PRNGKey(seed))
+def get_all_posterior_samples(
+    svi_result,
+    data: dict,
+    num_samples: int = 1000,
+    seed: int = 0,
+    max_ssm_modes: int | None = None,
+) -> dict:
+    """Draws all latent guide sites AND deterministic model sites."""
+    model_fn = partial(hierarchical_ep_model_vi, max_ssm_modes=max_ssm_modes)
+    guide_fn = partial(structured_hierarchical_guide, max_ssm_modes=max_ssm_modes)
 
-    # 1. Sample all latent parameters from the trained variational guide
-    guide_predictive = Predictive(
-        structured_hierarchical_guide,
+    guide_pred = Predictive(
+        guide_fn,
         params=svi_result.params,
         num_samples=num_samples,
     )
-    latent_samples = guide_predictive(k1, data=data)
+    guide_samples = guide_pred(jax.random.PRNGKey(seed + 10_000), data=data)
 
-    # 2. Evaluate model deterministic & predictive sites conditioned on those latents
-    model_predictive = Predictive(
-        hierarchical_ep_model_vi,
-        posterior_samples=latent_samples,
+    model_pred = Predictive(
+        model_fn,
+        posterior_samples=guide_samples,
     )
-    model_samples = model_predictive(k2, data=data)
+    model_samples = model_pred(jax.random.PRNGKey(seed + 20_000), data=data)
 
-    return {**latent_samples, **model_samples}
+    return {**guide_samples, **model_samples}
+
+
+def fit_or_load_full_cohort(
+    inputs: dict,
+    num_steps: int = 10_000,
+    lr: float = 2e-3,
+    num_samples: int = 1000,
+    seed: int = 1,
+    ckpt_path: str | Path = "full_cohort_samples.pkl",
+    max_ssm_modes: int | None = None,
+) -> dict:
+    """
+    Fits the full-cohort hierarchical VI model (or loads it from `ckpt_path`)
+    and returns every posterior sample site as NumPy arrays for compact
+    pickling. Used by the interpretability figures (SSM shape weights and
+    variance decomposition).
+    """
+    ckpt = Path(ckpt_path)
+    if ckpt.exists():
+        return pickle.loads(ckpt.read_bytes())
+
+    svi_res, _ = fit_calibrated_vi(
+        inputs, num_steps=num_steps, lr=lr, seed=seed, max_ssm_modes=max_ssm_modes)
+    samples = get_all_posterior_samples(
+        svi_res, inputs, num_samples=num_samples, seed=seed, max_ssm_modes=max_ssm_modes)
+
+    # Convert to NumPy for compact pickling
+    samples_np = {k: np.asarray(v) for k, v in samples.items()}
+    ckpt.parent.mkdir(parents=True, exist_ok=True)
+    ckpt.write_bytes(pickle.dumps(samples_np))
+    return samples_np
 
 def expand_to_2nd_degree(x: jnp.ndarray) -> jnp.ndarray:
     """Expands standardized 3-feature tensor into 9 near-orthogonal polynomial terms."""
@@ -761,6 +807,41 @@ def compute_unseen_posterior_r2_draws(
     return np.asarray(r2_A_draws), np.asarray(r2_V_draws)
 
 
+def sample_unseen_posterior_predictive(
+    samples: dict,
+    test_data: dict,
+    seed: int = 42,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Draws posterior predictive means and predictive replicates for rows
+    whose patient did not contribute observations to training (zero-shot).
+
+    Uses the trained marginal patient parameters (the hierarchical prior has
+    already been conditioned on the other patients), matching the
+    ``unseen_patients=False`` path of ``evaluate_test_fit`` but returning the
+    raw ``(mu, y_rep)`` arrays for plotting rather than aggregate metrics.
+
+    Returns:
+        (mu_A, y_rep_A, mu_V, y_rep_V), each of shape (S, N_test).
+    """
+    k2, k3 = jax.random.split(jax.random.PRNGKey(seed), 2)
+    idx = test_data["patient_indices"]
+    poly_A = expand_to_2nd_degree(test_data["flat_recip_atria"])
+    poly_V = expand_to_2nd_degree(test_data["flat_recip_ventricles"])
+
+    mu_A = samples["patient_baseline_A"][:, idx] + jnp.sum(
+        samples["patient_spatial_coefs_A"][:, idx, :] * poly_A[None, :, :], axis=-1
+    )
+    mu_V = samples["patient_baseline_V"][:, idx] + jnp.sum(
+        samples["patient_spatial_coefs_V"][:, idx, :] * poly_V[None, :, :], axis=-1
+    )
+
+    y_rep_A = np.asarray(
+        mu_A + samples["obs_noise_std_A"][:, None] * jax.random.normal(k2, mu_A.shape)
+    )
+    y_rep_V = np.asarray(
+        mu_V + samples["obs_noise_std_V"][:, None] * jax.random.normal(k3, mu_V.shape)
+    )
+    return np.asarray(mu_A), y_rep_A, np.asarray(mu_V), y_rep_V
 def slice_inputs_by_indices(data: dict, indices: np.ndarray) -> dict:
     """Slices long-format arrays while preserving J, ssm_modes, and scaling metadata."""
     sliced = {"J": data["J"], "ssm_modes": data["ssm_modes"]}
@@ -779,7 +860,7 @@ def slice_inputs_by_indices(data: dict, indices: np.ndarray) -> dict:
     return sliced
 
 
-def run_fig3_lopo_experiment(
+def run_zero_shot_lopo_experiment(
     inputs: dict,
     total_train_points: list[int] = (90, 180, 360, 540, 720),
     seeds: tuple[int, ...] = (0, 1, 2, 3, 4),
@@ -787,10 +868,10 @@ def run_fig3_lopo_experiment(
     lr: float = 2e-3,
     num_samples: int = 1000,
     test_size_per_mesh: int | None = 36,
-    ckpt_path: str = "fig3_lopo_results.pkl",
+    ckpt_path: str = "zero_shot_lopo_results.pkl",
 ) -> dict:
     """
-    Replicates Fig. 3 (Lanyon et al., 2026) for the Hierarchical VI model:
+    Zero-shot leave-one-patient-out scaling experiment for the Hierarchical VI model:
       - Leaves out each of the J=19 meshes in turn.
       - Draws `total_train_points` training simulations evenly across the 18 left-in
         meshes (from each mesh's training pool, excluding its final `test_size_per_mesh`
@@ -894,8 +975,8 @@ def run_fig3_lopo_experiment(
 
 
 
-def aggregate_fig3_results(
-    fig3_raw: dict,
+def aggregate_zero_shot_results(
+    zero_shot_raw: dict,
     total_train_points: list[int] = None,
     std_mode: str = "mean_of_stds",
 ) -> dict:
@@ -904,19 +985,19 @@ def aggregate_fig3_results(
 
     std_mode:
       - "mean_of_stds": average ±1 SD over repeated training samples & posterior draws
-                        (matches Fig. 3 caption wording).
+                        (matches the zero-shot figure caption wording).
       - "pooled": total SD combining within-patient (seed + posterior) and
                   between-patient variance via Law of Total Variance.
       - "between_patients": SD of per-patient mean R^2 across the 19 meshes.
     """
-    levels = sorted(fig3_raw.keys()) if total_train_points is None else list(total_train_points)
+    levels = sorted(zero_shot_raw.keys()) if total_train_points is None else list(total_train_points)
     out = {"train_points": np.asarray(levels), "A_mean": [], "A_std": [], "V_mean": [], "V_std": []}
 
     for n_total in levels:
-        patients = sorted(fig3_raw[n_total].keys())
+        patients = sorted(zero_shot_raw[n_total].keys())
         for prefix in ("A", "V"):
-            means = np.array([fig3_raw[n_total][p][f"{prefix}_mean"] for p in patients])
-            stds = np.array([fig3_raw[n_total][p][f"{prefix}_std"] for p in patients])
+            means = np.array([zero_shot_raw[n_total][p][f"{prefix}_mean"] for p in patients])
+            stds = np.array([zero_shot_raw[n_total][p][f"{prefix}_std"] for p in patients])
 
             out[f"{prefix}_mean"].append(np.mean(means))
             if std_mode == "mean_of_stds":
@@ -969,10 +1050,10 @@ def run_learning_curve_experiment(
     inputs: dict,
     source_patient: list = None,
     target_patient: int = 18,
-    train_points: np.ndarray = np.arange(10, 65, 5),
+    train_points: np.ndarray = np.array([1, 2, 5, 10, 20, 40, 60]),
     seeds: tuple[int, ...] = (0, 1, 2, 3, 4),
-    num_steps: int = 20_000,
-    train_pct: float = 0.8,
+    num_steps: int = 10_000,
+    train_pct: float = 40 / 180,  # 40 of each source mesh's 180 sims -> N_train = 720
     lr: float = 2e-3,
 ) -> dict:
     """
@@ -1142,3 +1223,172 @@ def aggregate_results(
         "V_std": V_std,
     }
 
+def run_outlier_adaptation(
+    inputs: dict,
+    target_p: int = 0,
+    n_target_list: tuple[int, ...] = (0, 2, 5, 20),
+    n_source_per_mesh: int = 10,
+    test_size: int = 36,
+    num_steps: int = 10_000,
+    lr: float = 2e-3,
+    num_samples: int = 1000,
+    seed: int = 1,
+    ckpt_path: str | Path | None = None,
+    overwrite: bool = False,
+) -> dict:
+    """Few-shot adaptation of a single (outlier) target patient.
+
+    Fits the hierarchical VI model on a fixed pool of ``n_source_per_mesh``
+    observations from every other patient, optionally adding the first
+    ``n_tgt`` observations of the target patient, and evaluates the posterior
+    predictive on the last ``test_size`` target rows. Resumable via a pickle
+    checkpoint: completed ``n_tgt`` runs are skipped on rerun unless the
+    settings (``meta``) changed.
+
+    Args:
+        inputs: model inputs from ``prepare_model_inputs``.
+        target_p: patient index to adapt to.
+        n_target_list: target training sizes to evaluate (0 = zero-shot).
+        n_source_per_mesh: source observations drawn per other patient.
+        test_size: number of held-out target rows used for evaluation.
+        num_steps/lr/num_samples/seed: VI fitting and sampling settings.
+        ckpt_path: checkpoint pickle path; defaults to
+            ``results/outlier_adaptation_p{target_p}.pkl``.
+        overwrite: recompute even when a matching checkpoint exists.
+
+    Returns:
+        dict with ``"meta"``, ``"y_true"`` ({"A", "V"}) and ``"runs"``
+        (per ``n_tgt``: {"A"/"V": y_pred, q05, q95, r2, rmse, cov90}) -- the
+        format consumed by ``plotting.plot_outlier_adaptation``.
+    """
+    if ckpt_path is None:
+        ckpt_path = (
+            Path(__file__).resolve().parent
+            / "results"
+            / f"outlier_adaptation_p{target_p}.pkl"
+        )
+    ckpt = Path(ckpt_path)
+
+    meta = {
+        "target_p": target_p,
+        "n_source_per_mesh": n_source_per_mesh,
+        "test_size": test_size,
+        "num_steps": num_steps,
+        "lr": lr,
+        "num_samples": num_samples,
+        "seed": seed,
+    }
+
+    if ckpt.exists() and not overwrite:
+        data = pickle.loads(ckpt.read_bytes())
+        if data.get("meta") != meta:
+            raise ValueError(
+                f"Cached file {ckpt} was created with different settings: "
+                f"{data.get('meta')} != {meta}. Use a new ckpt_path or overwrite=True."
+            )
+    else:
+        data = {"meta": meta, "y_true": {}, "runs": {}}
+
+    J = inputs["J"]
+    p_indices = np.asarray(inputs["patient_indices"])
+    source_patients = [q for q in range(J) if q != target_p]
+
+    target_all = np.where(p_indices == target_p)[0]
+    if len(target_all) <= test_size:
+        raise ValueError(
+            f"Patient {target_p} has {len(target_all)} rows; need > test_size={test_size}."
+        )
+
+    test_idx = target_all[-test_size:]
+    target_pool = target_all[:-test_size]
+    if len(target_pool) < max(n_target_list):
+        raise ValueError(
+            f"target_pool has {len(target_pool)} points, "
+            f"fewer than max(n_target_list)={max(n_target_list)}."
+        )
+
+    rng = np.random.default_rng(seed * 1000 + target_p)
+    source_chunks = []
+    for q in source_patients:
+        pool_q = np.where(p_indices == q)[0][:-test_size]
+        if len(pool_q) < n_source_per_mesh:
+            raise ValueError(
+                f"Source patient {q} has {len(pool_q)} pool points; "
+                f"need {n_source_per_mesh}."
+            )
+        source_chunks.append(rng.choice(pool_q, size=n_source_per_mesh, replace=False))
+    source_idx = np.concatenate(source_chunks)
+    nested_target_order = rng.permutation(target_pool)
+    test_data = slice_inputs_by_indices(inputs, test_idx)
+    poly_A = expand_to_2nd_degree(test_data["flat_recip_atria"])
+    poly_V = expand_to_2nd_degree(test_data["flat_recip_ventricles"])
+    y_true_A = np.asarray(test_data["flat_A_obs"])
+    y_true_V = np.asarray(test_data["flat_V_obs"])
+    data["y_true"] = {"A": y_true_A, "V": y_true_V}
+
+    def _pack(y_t, mu, y_rep):
+        y_p = np.mean(mu, axis=0)
+        q05, q95 = np.percentile(y_rep, [5.0, 95.0], axis=0)
+        mse = float(np.mean((y_t - y_p) ** 2))
+        r2 = float(1.0 - np.sum((y_t - y_p) ** 2) / np.sum((y_t - np.mean(y_t)) ** 2))
+        cov90 = float(np.mean((y_t >= q05) & (y_t <= q95)))
+        return {
+            "y_pred": y_p,
+            "q05": q05,
+            "q95": q95,
+            "r2": r2,
+            "rmse": float(np.sqrt(mse)),
+            "cov90": cov90,
+        }
+
+    ckpt.parent.mkdir(parents=True, exist_ok=True)
+    for n_tgt in n_target_list:
+        if n_tgt in data["runs"]:
+            continue
+
+        if n_tgt == 0:
+            train_idx = source_idx.astype(np.int32)
+        else:
+            train_idx = np.concatenate(
+                [source_idx, nested_target_order[:n_tgt]]
+            ).astype(np.int32)
+
+        train_data = slice_inputs_by_indices(inputs, train_idx)
+        svi_res, _ = fit_calibrated_vi(train_data, num_steps=num_steps, lr=lr, seed=seed)
+        samples = get_all_posterior_samples(
+            svi_res, train_data, num_samples=num_samples, seed=seed + 1
+        )
+
+        if n_tgt == 0:
+            mu_A, y_rep_A, mu_V, y_rep_V = sample_unseen_posterior_predictive(
+                samples, test_data, seed=seed + 200
+            )
+        else:
+            kA, kV = jax.random.split(jax.random.PRNGKey(seed + 200 + n_tgt))
+            mu_A = (
+                samples["patient_baseline_A"][:, target_p : target_p + 1]
+                + jnp.einsum(
+                    "sm,nm->sn", samples["patient_spatial_coefs_A"][:, target_p, :], poly_A
+                )
+            )
+            mu_V = (
+                samples["patient_baseline_V"][:, target_p : target_p + 1]
+                + jnp.einsum(
+                    "sm,nm->sn", samples["patient_spatial_coefs_V"][:, target_p, :], poly_V
+                )
+            )
+            y_rep_A = np.asarray(
+                mu_A + samples["obs_noise_std_A"][:, None] * jax.random.normal(kA, mu_A.shape)
+            )
+            y_rep_V = np.asarray(
+                mu_V + samples["obs_noise_std_V"][:, None] * jax.random.normal(kV, mu_V.shape)
+            )
+            mu_A, mu_V = np.asarray(mu_A), np.asarray(mu_V)
+
+        data["runs"][n_tgt] = {
+            "A": _pack(y_true_A, mu_A, y_rep_A),
+            "V": _pack(y_true_V, mu_V, y_rep_V),
+        }
+        ckpt.write_bytes(pickle.dumps(data))
+
+    return data

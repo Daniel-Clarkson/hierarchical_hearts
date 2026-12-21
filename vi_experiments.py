@@ -8,30 +8,33 @@ serialization around upstream calls -- all model code lives in the library.
 
 Subcommands (see ``python vi_experiments.py <cmd> --help``)
 -----------------------------------------------------------
-fig3          Leave-one-patient-out experiment (Fig. 3). Checkpoints after every
-              (train-size, patient) pair into a pickle; rerunning resumes.
-fig5-all      Per-patient learning curves for all patients + average figure
-              (reproduces fig5_hierarchical_vi_avg.png). Resumable via its pickle.
-fig5-patient  Learning curve for a single target patient.
-heldout-model In-sample fit with one fully held-out patient; draws posterior
-              samples and prints out-of-sample R^2 for the held-out patient
-              (no committed figure).
-replot-fig3   Regenerate fig3_improved_vi.png/pdf from an existing curves pickle
-              (no fitting needed) -- reproduces the committed figure.
-replot-fig5   Regenerate fig5_hierarchical_vi_avg.png/pdf from the committed
-              average-results pickle (no fitting needed).
-doctor        Sanity-check Python/deps, library imports, dataset and committed
-              artifacts without fitting; exits non-zero on any failure. Run first.
+zero-shot       Zero-shot leave-one-patient-out experiment. Checkpoints after
+                every (train-size, patient) pair into a pickle; rerunning resumes.
+few-shot-all    Per-patient learning curves for all patients + average figure
+                (reproduces few_shot_hierarchical_vi_avg.png). Resumable via
+                its pickle.
+few-shot-patient Learning curve for a single target patient.
+heldout-model   In-sample fit with one fully held-out patient; draws posterior
+                samples and prints out-of-sample R^2 for the held-out patient
+                (no committed figure).
+posterior-samples Fit (or load) the full-cohort model and dump every posterior
+                sample site to a pickle for the interpretability figures.
+replot-zero-shot Regenerate zero_shot_curves.png/pdf from an existing curves
+                pickle (no fitting needed) -- reproduces the committed figure.
+replot-few-shot Regenerate few_shot_hierarchical_vi_avg.png/pdf from the
+                committed average-results pickle (no fitting needed).
+doctor          Sanity-check Python/deps, library imports, dataset and committed
+                artifacts without fitting; exits non-zero on any failure. Run first.
 
 Examples
 --------
     # Reproduce the committed figures without any expensive refitting:
-    .venv/bin/python vi_experiments.py replot-fig3 --out-dir results/regenerated
-    .venv/bin/python vi_experiments.py replot-fig5 --out-dir results/regenerated
+    .venv/bin/python vi_experiments.py replot-zero-shot --out-dir results/regenerated
+    .venv/bin/python vi_experiments.py replot-few-shot --out-dir results/regenerated
 
     # Full experiments (defaults match the parameters used for committed figures):
-    .venv/bin/python vi_experiments.py fig3        --out-dir results/cli/fig3
-    .venv/bin/python vi_experiments.py fig5-all   --out-dir results/cli/fig5_all
+    .venv/bin/python vi_experiments.py zero-shot    --out-dir results/cli/zero_shot
+    .venv/bin/python vi_experiments.py few-shot-all --out-dir results/cli/few_shot_all
 """
 from __future__ import annotations
 
@@ -61,11 +64,12 @@ REQUIRED_DEFS = (
     "evaluate_test_fit",
     "compute_unseen_posterior_r2_draws",
     "slice_inputs_by_indices",
-    "run_fig3_lopo_experiment",
-    "aggregate_fig3_results",
+    "run_zero_shot_lopo_experiment",
+    "aggregate_zero_shot_results",
     "run_learning_curve_experiment",
     "compute_posterior_r2_draws",
     "aggregate_results",
+    "fit_or_load_full_cohort",
 )
 
 # Figure-plotting helpers, checked separately since they live in plotting.py.
@@ -73,7 +77,7 @@ REQUIRED_PLOTTING = (
     "plot_oos_curves",
     "plot_few_shot_adaptation_curves",
     "plot_test_diagnostics",
-    "LATENT_FEATURE_EMULATOR",
+    "GP_DISCREPANCY_EMULATOR",
 )
 
 
@@ -118,10 +122,10 @@ def _int_list(csv):
 
 
 # ---------------------------------------------------------------------------
-# fig3 -- leave-one-patient-out (Fig. 3)
+# zero-shot -- leave-one-patient-out
 # ---------------------------------------------------------------------------
 
-def cmd_fig3(args):
+def cmd_zero_shot(args):
     inputs = load_inputs(resolve_data_dir(args.data_dir), args.n_modes)
     out_dir = Path(args.out_dir).expanduser()
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -129,13 +133,13 @@ def cmd_fig3(args):
     train_points = (
         _int_list(args.train_points) if args.train_points else list(range(180, 721, 90))
     )
-    ckpt_path = out_dir / "fig3_lopo_raw.pkl"
-    print(f"[fig3] {len(train_points)} train sizes x {inputs['J']} held-out meshes, "
+    ckpt_path = out_dir / "zero_shot_lopo_raw.pkl"
+    print(f"[zero-shot] {len(train_points)} train sizes x {inputs['J']} held-out meshes, "
           f"seeds={tuple(_int_list(args.seeds))}, num_steps={args.num_steps}")
     if ckpt_path.exists():
-        print(f"[fig3] resuming from existing checkpoint: {ckpt_path}")
+        print(f"[zero-shot] resuming from existing checkpoint: {ckpt_path}")
 
-    raw = hvi.run_fig3_lopo_experiment(
+    raw = hvi.run_zero_shot_lopo_experiment(
         inputs,
         total_train_points=train_points,
         seeds=tuple(_int_list(args.seeds)),
@@ -145,37 +149,37 @@ def cmd_fig3(args):
         ckpt_path=str(ckpt_path),
     )
 
-    curves = {"Hierarchical VI (LOPO)": hvi.aggregate_fig3_results(raw, train_points)}
-    if args.with_latent:
-        latent_pkl = Path(args.with_latent) if args.with_latent != "auto" else (
-            RESULTS_DIR / "fig3_standardized_model" / "fig3_curves.pkl")
-        curves["Latent-feature Emulator"] = pickle.loads(latent_pkl.read_bytes())[
-            "Latent-feature Emulator"]
+    curves = {"Hierarchical VI (LOPO)": hvi.aggregate_zero_shot_results(raw, train_points)}
+    if args.with_emulator:
+        emulator_pkl = Path(args.with_emulator) if args.with_emulator != "auto" else (
+            RESULTS_DIR / "zero_shot_standardized_model" / "zero_shot_curves.pkl")
+        curves["GP Discrepancy Emulator"] = pickle.loads(emulator_pkl.read_bytes())[
+            "GP Discrepancy Emulator"]
 
-    curves_path = out_dir / "fig3_aggregated_curves.pkl"
+    curves_path = out_dir / "zero_shot_aggregated_curves.pkl"
     curves_path.write_bytes(pickle.dumps(curves))
     for ext in (".png", ".pdf"):
         save = out_dir / (args.figure_stem + ext)
         viz.plot_oos_curves(curves, style=args.style, save_path=str(save), dpi=args.dpi)
-        print(f"[fig3] wrote {save}")
-    print(f"[fig3] wrote {curves_path}")
+        print(f"[zero-shot] wrote {save}")
+    print(f"[zero-shot] wrote {curves_path}")
 
 
-def cmd_replot_fig3(args):
+def cmd_replot_zero_shot(args):
     curves = pickle.loads(Path(args.curves_pkl).expanduser().read_bytes())
     out_dir = Path(args.out_dir).expanduser()
     out_dir.mkdir(parents=True, exist_ok=True)
     for ext in (".png", ".pdf"):
-        save = out_dir / ("fig3_improved_vi" + ext)
+        save = out_dir / ("zero_shot_curves" + ext)
         viz.plot_oos_curves(curves, style=args.style, save_path=str(save), dpi=args.dpi)
-        print(f"[replot-fig3] wrote {save}")
+        print(f"[replot-zero-shot] wrote {save}")
 
 
 # ---------------------------------------------------------------------------
-# fig5 -- learning curves (Fig. 5)
+# few-shot -- learning curves
 # ---------------------------------------------------------------------------
 
-def _run_fig5_patient(inputs, patient, train_points, seeds, num_steps, train_pct):
+def _run_few_shot_patient(inputs, patient, train_points, seeds, num_steps, train_pct):
     result = hvi.run_learning_curve_experiment(
         inputs,
         source_patient=None,          # use all other patients as sources
@@ -190,19 +194,19 @@ def _run_fig5_patient(inputs, patient, train_points, seeds, num_steps, train_pct
     return result
 
 
-def cmd_fig5_all(args):
+def cmd_few_shot_all(args):
     inputs = load_inputs(resolve_data_dir(args.data_dir), args.n_modes)
     out_dir = Path(args.out_dir).expanduser()
     out_dir.mkdir(parents=True, exist_ok=True)
 
     train_points = _int_list(args.train_points) if args.train_points else [1, 2, 5, 10, 20, 40, 60]
     seeds = tuple(_int_list(args.seeds))
-    per_patient_path = out_dir / "fig5_per_patient_results.pkl"
+    per_patient_path = out_dir / "few_shot_per_patient_results.pkl"
 
     per_patient = {}
     if args.resume and per_patient_path.exists():
         per_patient = pickle.loads(per_patient_path.read_bytes())
-        print(f"[fig5-all] resuming {len(per_patient)}/{inputs['J']} patients from {per_patient_path}")
+        print(f"[few-shot-all] resuming {len(per_patient)}/{inputs['J']} patients from {per_patient_path}")
 
     for patient in range(inputs["J"]):
         if patient in per_patient:
@@ -210,56 +214,84 @@ def cmd_fig5_all(args):
             continue
         print(f"Patient {patient}:")
         try:
-            per_patient[patient] = _run_fig5_patient(
+            per_patient[patient] = _run_few_shot_patient(
                 inputs, patient, train_points, seeds, args.num_steps, args.train_pct)
         except Exception as exc:  # keep the ensemble resumable
-            print(f"[fig5-all] patient {patient} failed ({exc!r}); continuing")
+            print(f"[few-shot-all] patient {patient} failed ({exc!r}); continuing")
             continue
         per_patient_path.write_bytes(pickle.dumps(per_patient))
 
     if not per_patient:
-        raise SystemExit("[fig5-all] no patients completed; nothing to aggregate.")
+        raise SystemExit("[few-shot-all] no patients completed; nothing to aggregate.")
 
     results = [per_patient[p] for p in sorted(per_patient)]
     avg = hvi.aggregate_results(results, std_mode=args.std_mode)
-    (out_dir / "fig5_avg_results.pkl").write_bytes(pickle.dumps(avg))
+    (out_dir / "few_shot_avg_results.pkl").write_bytes(pickle.dumps(avg))
 
     label = f"Hierarchical VI ({len(results)}-patient avg)"
     for ext in (".png", ".pdf"):
-        save = out_dir / ("fig5_hierarchical_vi_avg" + ext)
+        save = out_dir / ("few_shot_hierarchical_vi_avg" + ext)
         viz.plot_few_shot_adaptation_curves(avg, default_label=label, save_path=str(save), dpi=args.dpi)
-        print(f"[fig5-all] wrote {save}")
-    print(f"[fig5-all] wrote {out_dir / 'fig5_avg_results.pkl'}")
+        print(f"[few-shot-all] wrote {save}")
+    print(f"[few-shot-all] wrote {out_dir / 'few_shot_avg_results.pkl'}")
 
 
-def cmd_fig5_patient(args):
+def cmd_few_shot_patient(args):
     inputs = load_inputs(resolve_data_dir(args.data_dir), args.n_modes)
     train_points = _int_list(args.train_points) if args.train_points else [1, 2, 5, 10, 20, 40, 60]
 
     print(f"Learning Curve Experiment: Patient {args.patient} (Target)")
-    result = _run_fig5_patient(
+    result = _run_few_shot_patient(
         inputs, args.patient, train_points, tuple(_int_list(args.seeds)),
         args.num_steps, args.train_pct)
 
     out_dir = Path(args.out_dir).expanduser()
     out_dir.mkdir(parents=True, exist_ok=True)
-    (out_dir / f"fig5_patient{args.patient}.pkl").write_bytes(pickle.dumps(result))
-    save = out_dir / f"fig5_patient{args.patient}.png"
+    (out_dir / f"few_shot_patient{args.patient}.pkl").write_bytes(pickle.dumps(result))
+    save = out_dir / f"few_shot_patient{args.patient}.png"
     viz.plot_few_shot_adaptation_curves(
         result, default_label=f"Hierarchical VI (Patient {args.patient})",
         save_path=str(save), dpi=args.dpi)
-    print(f"[fig5-patient] wrote {save}")
+    print(f"[few-shot-patient] wrote {save}")
 
 
-def cmd_replot_fig5(args):
+def cmd_replot_few_shot(args):
     avg = pickle.loads(Path(args.avg_pkl).expanduser().read_bytes())
     out_dir = Path(args.out_dir).expanduser()
     out_dir.mkdir(parents=True, exist_ok=True)
     for ext in (".png", ".pdf"):
-        save = out_dir / ("fig5_hierarchical_vi_avg" + ext)
+        save = out_dir / ("few_shot_hierarchical_vi_avg" + ext)
         viz.plot_few_shot_adaptation_curves(avg, default_label="Hierarchical VI (19-patient avg)",
                        save_path=str(save), dpi=args.dpi)
-        print(f"[replot-fig5] wrote {save}")
+        print(f"[replot-few-shot] wrote {save}")
+
+
+# ---------------------------------------------------------------------------
+# posterior-samples -- full-cohort posterior draws for interpretability figures
+# ---------------------------------------------------------------------------
+
+def cmd_posterior_samples(args):
+    """Fit (or load) the full-cohort model and dump all posterior sample sites."""
+    inputs = load_inputs(resolve_data_dir(args.data_dir), args.n_modes)
+    ckpt_path = Path(args.ckpt_path).expanduser()
+    if ckpt_path.exists():
+        print(f"[posterior-samples] loading existing checkpoint: {ckpt_path}")
+    else:
+        print(f"[posterior-samples] fitting full-cohort model ({args.num_steps} steps, "
+              f"seed={args.seed}); this takes a while...")
+
+    samples = hvi.fit_or_load_full_cohort(
+        inputs,
+        num_steps=args.num_steps,
+        lr=args.lr,
+        num_samples=args.num_samples,
+        seed=args.seed,
+        ckpt_path=str(ckpt_path),
+        max_ssm_modes=args.max_ssm_modes,
+    )
+    print(f"[posterior-samples] {len(samples)} sample sites, "
+          f"{len(next(iter(samples.values())))} draws each")
+    print(f"[posterior-samples] wrote {ckpt_path}")
 
 
 # ---------------------------------------------------------------------------
@@ -272,7 +304,7 @@ def cmd_heldout_model(args):
     Trains on all patients except ``--patient`` (each patient is one mesh), then
     draws posterior samples and computes out-of-sample R^2 for the held-out
     patient's observations via compute_unseen_posterior_r2_draws -- the same
-    pattern used inside run_fig3_lopo_experiment.
+    pattern used inside run_zero_shot_lopo_experiment.
     """
     inputs = load_inputs(resolve_data_dir(args.data_dir), args.n_modes)
 
@@ -356,9 +388,9 @@ def cmd_doctor(args):
 
     print("[doctor] committed replot artifacts")
     artifact_checks = (
-        (RESULTS_DIR / "fig3_standardized_model" / "fig3_curves.pkl",
-         ("Hierarchical VI (LOPO)", "Latent-feature Emulator")),
-        (RESULTS_DIR / "fig5_standardized_model" / "fig5_avg_results.pkl",
+        (RESULTS_DIR / "zero_shot_standardized_model" / "zero_shot_curves.pkl",
+         ("Hierarchical VI (LOPO)", "GP Discrepancy Emulator")),
+        (RESULTS_DIR / "few_shot_standardized_model" / "few_shot_avg_results.pkl",
          ("train_points", "A_mean", "A_std", "V_mean", "V_std")),
     )
     for path, required_keys in artifact_checks:
@@ -378,8 +410,8 @@ def cmd_doctor(args):
               f"before running experiments.")
         return 1
     print("[doctor] all checks passed. Suggested first run (instant, no fitting):")
-    print("    python vi_experiments.py replot-fig3 --out-dir results/regenerated")
-    print("    python vi_experiments.py replot-fig5 --out-dir results/regenerated")
+    print("    python vi_experiments.py replot-zero-shot --out-dir results/regenerated")
+    print("    python vi_experiments.py replot-few-shot --out-dir results/regenerated")
     return 0
 
 
@@ -396,7 +428,7 @@ def build_parser():
         formatter_class=argparse.RawDescriptionHelpFormatter)
     subs = parser.add_subparsers(dest="command", required=True)
 
-    p = subs.add_parser("fig3", help="leave-one-patient-out experiment (Fig. 3)")
+    p = subs.add_parser("zero-shot", help="zero-shot leave-one-patient-out experiment")
     _add_common(p)
     p.add_argument("--train-points", type=_int_list, default=None,
                    help="comma-separated total training sizes (default: 180..720 step 90)")
@@ -404,32 +436,34 @@ def build_parser():
     p.add_argument("--num-steps", type=int, default=10_000)
     p.add_argument("--test-size-per-mesh", type=int, default=36,
                    help="held-out obs per mesh; <=0 keeps everything as train pool")
-    p.add_argument("--figure-stem", default="fig3_improved_vi")
+    p.add_argument("--figure-stem", default="zero_shot_curves")
     p.add_argument("--style", choices=["errorbar", "band"], default="errorbar")
-    p.add_argument("--with-latent", nargs="?", const="auto", default=None, metavar="CURVES_PKL",
-                   help="overlay committed Latent-feature Emulator curve (from pickle if given)")
-    p.set_defaults(func=cmd_fig3)
+    p.add_argument("--with-emulator", nargs="?", const="auto", default=None, metavar="CURVES_PKL",
+                   help="overlay committed GP Discrepancy Emulator curve (from pickle if given)")
+    p.set_defaults(func=cmd_zero_shot)
 
-    p = subs.add_parser("fig5-all", help="per-patient learning curves + average figure")
+    p = subs.add_parser("few-shot-all", help="per-patient learning curves + average figure")
     _add_common(p)
     p.add_argument("--train-points", type=_int_list, default=None)
-    p.add_argument("--seeds", type=_int_list, default=[1, 2, 3],
-                   help="comma-separated seeds (default: 1,2,3 as in committed figure)")
+    p.add_argument("--seeds", type=_int_list, default=[0, 1, 2, 3, 4],
+                   help="comma-separated seeds (default: 0,1,2,3,4)")
     p.add_argument("--num-steps", type=int, default=10_000)
-    p.add_argument("--train-pct", type=float, default=0.2222223)
+    p.add_argument("--train-pct", type=float, default=0.2222223,
+                   help="fraction of each source mesh used for training (0.2222 = 40/180 -> 720 total)")
     p.add_argument("--std-mode", choices=["mean_of_stds", "between_patients", "pooled"],
                    default="mean_of_stds")
     p.add_argument("--resume", action="store_true", help="reuse existing per-patient checkpoint")
-    p.set_defaults(func=cmd_fig5_all)
+    p.set_defaults(func=cmd_few_shot_all)
 
-    p = subs.add_parser("fig5-patient", help="learning curve for a single patient")
+    p = subs.add_parser("few-shot-patient", help="learning curve for a single patient")
     _add_common(p)
     p.add_argument("--patient", type=int, default=18, metavar="IDX")
     p.add_argument("--train-points", type=_int_list, default=None)
     p.add_argument("--seeds", type=_int_list, default=[0, 1, 2, 3, 4])
-    p.add_argument("--num-steps", type=int, default=20_000)
-    p.add_argument("--train-pct", type=float, default=0.8)
-    p.set_defaults(func=cmd_fig5_patient)
+    p.add_argument("--num-steps", type=int, default=10_000)
+    p.add_argument("--train-pct", type=float, default=0.2222223,
+                   help="fraction of each source mesh used for training (0.2222 = 40/180 -> 720 total)")
+    p.set_defaults(func=cmd_few_shot_patient)
 
     p = subs.add_parser("heldout-model", help="fit on all-but-one patient; held-out R^2")
     _add_common(p)
@@ -441,20 +475,32 @@ def build_parser():
     p.add_argument("--num-samples", type=int, default=1000)
     p.set_defaults(func=cmd_heldout_model)
 
-    p = subs.add_parser("replot-fig3", help="regenerate Fig. 3 from a curves pickle")
-    p.add_argument("--curves-pkl", default=str(RESULTS_DIR / "fig3_standardized_model"
-                                               / "fig3_curves.pkl"))
+    p = subs.add_parser("posterior-samples",
+                        help="fit/load full-cohort model and dump all posterior sample sites")
+    _add_common(p)
+    p.add_argument("--num-steps", type=int, default=10_000)
+    p.add_argument("--lr", type=float, default=2e-3)
+    p.add_argument("--seed", type=int, default=1)
+    p.add_argument("--num-samples", type=int, default=1000)
+    p.add_argument("--max-ssm-modes", type=int, default=None,
+                   help="limit SSM shape modes modulating patient coefficients (default: min(K, 3))")
+    p.add_argument("--ckpt-path", default=str(RESULTS_DIR / "full_cohort_samples.pkl"))
+    p.set_defaults(func=cmd_posterior_samples)
+
+    p = subs.add_parser("replot-zero-shot", help="regenerate the zero-shot curves from a pickle")
+    p.add_argument("--curves-pkl", default=str(RESULTS_DIR / "zero_shot_standardized_model"
+                                               / "zero_shot_curves.pkl"))
     p.add_argument("--out-dir", required=True)
     p.add_argument("--style", choices=["errorbar", "band"], default="errorbar")
     p.add_argument("--dpi", type=int, default=300)
-    p.set_defaults(func=cmd_replot_fig3)
+    p.set_defaults(func=cmd_replot_zero_shot)
 
-    p = subs.add_parser("replot-fig5", help="regenerate Fig. 5 average from committed pickle")
-    p.add_argument("--avg-pkl", default=str(RESULTS_DIR / "fig5_standardized_model"
-                                            / "fig5_avg_results.pkl"))
+    p = subs.add_parser("replot-few-shot", help="regenerate the few-shot average from committed pickle")
+    p.add_argument("--avg-pkl", default=str(RESULTS_DIR / "few_shot_standardized_model"
+                                            / "few_shot_avg_results.pkl"))
     p.add_argument("--out-dir", required=True)
     p.add_argument("--dpi", type=int, default=300)
-    p.set_defaults(func=cmd_replot_fig5)
+    p.set_defaults(func=cmd_replot_few_shot)
 
     p = subs.add_parser("doctor", help="sanity-check environment and artifacts (no fitting)")
     p.add_argument("--data-dir", default=None, help="electrophysiology data directory")
@@ -464,8 +510,8 @@ def build_parser():
     return parser
 
 
-COMMANDS = ("fig3", "fig5-all", "fig5-patient", "heldout-model",
-            "replot-fig3", "replot-fig5", "doctor")
+COMMANDS = ("zero-shot", "few-shot-all", "few-shot-patient", "heldout-model",
+            "posterior-samples", "replot-zero-shot", "replot-few-shot", "doctor")
 
 
 def main(argv=None):

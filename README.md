@@ -30,8 +30,9 @@ pip install numpy jax numpyro optax matplotlib pandas
 ```
 
 The electrophysiology dataset (~6.6 MB, 19 patients, from the
-[Digital Tapestry](https://digitaltapestry.org/) whole-heart EP collection) is
-committed under `Data/digital tapestry/`. Then verify your setup **before**
+[Lanyon et al. reaction-eikonal EP cohort](https://zenodo.org/records/14639850)
+simulated on Digital Tapestry meshes) is committed under
+`Data/digital tapestry/`. Then verify your setup **before**
 running anything expensive:
 
 ```bash
@@ -52,21 +53,22 @@ figures in `results/` are **never overwritten** -- experiments default to
 | Command | Reproduces / does | Cost (approx.) |
 |---|---|---|
 | `doctor` | Sanity-check environment & artifacts | seconds |
-| `replot-fig3` | `fig3_improved_vi.png/pdf` from committed curves pickle | seconds |
-| `replot-fig5` | `fig5_hierarchical_vi_avg.png/pdf` from committed results pickle | seconds |
+| `replot-zero-shot` | `zero_shot_curves.png/pdf` from committed curves pickle | seconds |
+| `replot-few-shot` | `few_shot_hierarchical_vi_avg.png/pdf` from committed results pickle | seconds |
 | `heldout-model` | In-sample fit with one fully held-out patient (metrics only) | minutes |
-| `fig5-patient` | Learning curve for a single patient (`--patient IDX`) | minutes |
-| `fig3` | Leave-one-patient-out experiment (**Fig. 3**) | hours -- resumable via pickle checkpoints |
-| `fig5-all` | Per-patient learning curves + average figure (**Fig. 5 avg**) | hours -- resumable with `--resume` |
+| `few-shot-patient` | Learning curve for a single patient (`--patient IDX`) | minutes |
+| `zero-shot` | Zero-shot leave-one-patient-out experiment | hours -- resumable via pickle checkpoints |
+| `few-shot-all` | Per-patient learning curves + average figure | hours -- resumable with `--resume` |
+| `posterior-samples` | Fit/load the full-cohort model and dump all posterior sample sites (for the interpretability figures) | hours -- cached in `results/full_cohort_samples.pkl` |
 
 ```bash
 # Reproduce the committed figures without any refitting:
-python vi_experiments.py replot-fig3 --out-dir results/regenerated
-python vi_experiments.py replot-fig5 --out-dir results/regenerated
+python vi_experiments.py replot-zero-shot --out-dir results/regenerated
+python vi_experiments.py replot-few-shot --out-dir results/regenerated
 
 # Full experiments (defaults match the parameters of the committed figures):
-python vi_experiments.py fig3      --seeds 0,1,2,3,4 --num-steps 10000
-python vi_experiments.py fig5-all  --seeds 1,2,3     --resume
+python vi_experiments.py zero-shot     --seeds 0,1,2,3,4 --num-steps 10000
+python vi_experiments.py few-shot-all  --seeds 0,1,2,3,4 --resume
 
 # See all options for any command:
 python vi_experiments.py <command> --help
@@ -100,17 +102,26 @@ vi_experiments.py        consolidated CLI (all experiments + replots)
 **Code** is MIT licensed -- see [LICENSE](LICENSE).
 
 **Data**: the committed EP dataset (`Data/digital tapestry/Whole-Heart Electrophysiology`,
-19 patient meshes) comes from the Digital Tapestry collection:
+19 patient meshes) is the reaction-eikonal EP cohort deposited on Zenodo:
+
+> Lanyon C., Rodero C., Qayyum A., Baptiste T.M.G., Niederer S., Wilkinson R.,
+> "Reaction-eikonal model of electrophysiology simulated on a virtual cohort of
+> nineteen adult healthy four-chamber heart meshes from CT images",
+> *Zenodo*, v1, 2025.
+> DOI: [10.5281/zenodo.14639850](https://doi.org/10.5281/zenodo.14639850).
+> Licensed under CC BY 4.0.
+
+The underlying healthy-heart meshes come from the Digital Tapestry atlas:
 
 > Rodero C. *et al.*, "Linking statistical shape models and simulated function in the
 > healthy adult human heart", *PLoS Computational Biology* 17(4):e1008851, 2021.
 > DOI: [10.1371/journal.pcbi.1008851](https://doi.org/10.1371/journal.pcbi.1008851).
-> Licensed under CC BY 4.0.
 
-**Benchmark curves**: the reference curves overlaid on Fig. 3 are from
+**Benchmark curves**: the GP Discrepancy Emulator reference curves overlaid on
+the zero-shot figure are from
 
 > Lanyon C.W., Rodero C., Qayyum A., Baptiste T.M., Niederer S.A., Wilkinson R.D.,
 > "Weaving the digital tapestry: methods for emulating cohorts of cardiac digital twins
 > using Gaussian processes", *Annals of Biomedical Engineering* 54(2):514-530, 2026.
 > DOI: [10.1007/s10439-025-03890-0](https://doi.org/10.1007/s10439-025-03890-0).
-> (Hardcoded in `plotting.py` as `LATENT_FEATURE_EMULATOR`.)
+> (Hardcoded in `plotting.py` as `GP_DISCREPANCY_EMULATOR`.)
